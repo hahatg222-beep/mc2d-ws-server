@@ -1,8 +1,10 @@
+"use strict";
+
 const http = require("http");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const rooms = new Map();
 
 const server = http.createServer((req, res) => {
@@ -37,25 +39,28 @@ function genId() {
 function genRoomCode() {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let code = "";
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 6; i += 1) {
     code += chars[Math.floor(Math.random() * chars.length)];
   }
   return code;
 }
 
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
 function createDefaultRoomState(opts = {}) {
+  const src = isPlainObject(opts) ? opts : {};
+  const dayNum = Number(src.day);
   return {
-    day: Number.isFinite(Number(opts.day)) ? Number(opts.day) : 1,
-    season: String(opts.season || "spring"),
-    weather: String(opts.weather || "clear"),
-    tileDeltas: opts.tileDeltas && typeof opts.tileDeltas === "object" ? opts.tileDeltas : {},
-    chests: opts.chests && typeof opts.chests === "object" ? opts.chests : {},
-    furnaces: opts.furnaces && typeof opts.furnaces === "object" ? opts.furnaces : {},
-    furnitureStates:
-      opts.furnitureStates && typeof opts.furnitureStates === "object"
-        ? opts.furnitureStates
-        : {},
-    campfires: opts.campfires && typeof opts.campfires === "object" ? opts.campfires : {},
+    day: Number.isFinite(dayNum) && dayNum > 0 ? Math.floor(dayNum) : 1,
+    season: typeof src.season === "string" && src.season ? src.season : "spring",
+    weather: typeof src.weather === "string" && src.weather ? src.weather : "clear",
+    tileDeltas: isPlainObject(src.tileDeltas) ? { ...src.tileDeltas } : {},
+    chests: isPlainObject(src.chests) ? { ...src.chests } : {},
+    furnaces: isPlainObject(src.furnaces) ? { ...src.furnaces } : {},
+    furnitureStates: isPlainObject(src.furnitureStates) ? { ...src.furnitureStates } : {},
+    campfires: isPlainObject(src.campfires) ? { ...src.campfires } : {},
     peers: [],
   };
 }
@@ -94,6 +99,7 @@ function cleanupClient(roomCode, ws) {
   if (!roomCode) return;
   const room = rooms.get(roomCode);
   if (!room) return;
+
   const info = room.clients.get(ws);
   room.clients.delete(ws);
 
@@ -112,7 +118,7 @@ function cleanupClient(roomCode, ws) {
 
   broadcast(room, {
     type: "player_left",
-    playerId: info?.playerId,
+    playerId: info ? info.playerId : null,
     players,
     roomState,
   });
@@ -129,40 +135,49 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (!isPlainObject(msg)) return;
     const type = String(msg.type || "");
 
     if (type === "ping") {
-      ws.send(JSON.stringify({ type: "pong" }));
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "pong" }));
+      }
       return;
     }
 
     if (type === "create_room" || type === "join_room" || type === "rejoin_room") {
-      if (currentRoom) cleanupClient(currentRoom, ws);
+      if (currentRoom) {
+        cleanupClient(currentRoom, ws);
+      }
 
       let roomCode = String(msg.roomCode || "").trim().toUpperCase();
-      if (!roomCode) roomCode = type === "create_room" ? genRoomCode() : "DEFAULT";
+      if (!roomCode) {
+        roomCode = type === "create_room" ? genRoomCode() : "DEFAULT";
+      }
 
       if (!rooms.has(roomCode)) {
+        const initOpts = isPlainObject(msg.roomState) ? msg.roomState : msg;
         rooms.set(roomCode, {
           hostId: null,
           clients: new Map(),
-          state: createDefaultRoomState(msg.roomState || msg),
+          state: createDefaultRoomState(initOpts),
         });
       }
 
       const room = rooms.get(roomCode);
-      const playerId = String(msg.playerId || genId());
+      const rawPlayerId = String(msg.playerId || "").trim();
+      const playerId = rawPlayerId || genId();
       const name = String(msg.name || "Người chơi").trim().slice(0, 18) || "Người chơi";
 
       if (!room.hostId || type === "create_room") {
         room.hostId = playerId;
       }
 
-      if (msg.roomState && typeof msg.roomState === "object") {
-        room.state = {
+      if (isPlainObject(msg.roomState)) {
+        room.state = createDefaultRoomState({
           ...room.state,
           ...msg.roomState,
-        };
+        });
       }
 
       currentRoom = roomCode;
@@ -172,68 +187,21 @@ wss.on("connection", (ws) => {
       const players = getRoomPlayers(room);
       const roomState = buildRoomState(room, players);
 
-      ws.send(
-        JSON.stringify({
-          type: "room_joined",
-          roomCode,
-          playerId,
-          isHost,
-          rejoined: type === "rejoin_room",
-          players,
-          roomState,
-        })
-      );
-
-      broadcast(
-        room,
-        {
-          type: "player_joined",
-          playerId,
-          name,
-          isHost,
-          players,
-          roomState,
-        },
-        ws
-      );
-      return;
-    }
-
-    if (type === "room_state_update" || type === "world_sync") {
-      if (!currentRoom || !rooms.has(currentRoom)) return;
-      const room = rooms.get(currentRoom);
-      const patch = msg.roomState || msg.state || msg;
-      if (patch && typeof patch === "object") {
-        room.state = {
-          ...room.state,
-          day: Number.isFinite(Number(patch.day)) ? Number(patch.day) : room.state.day,
-          season: patch.season || room.state.season,
-          weather: patch.weather || room.state.weather,
-          tileDeltas: patch.tileDeltas || room.state.tileDeltas,
-          chests: patch.chests || room.state.chests,
-          furnaces: patch.furnaces || room.state.furnaces,
-          furnitureStates: patch.furnitureStates || room.state.furnitureStates,
-          campfires: patch.campfires || room.state.campfires,
-        };
+      if (ws.readyState === 1) {
+        ws.send(
+          JSON.stringify({
+            type: "room_joined",
+            roomCode,
+            playerId,
+            isHost,
+            rejoined: type === "rejoin_room",
+            players,
+            roomState,
+          })
+        );
       }
-      const players = getRoomPlayers(room);
+
       broadcast(
         room,
         {
-          type,
-          roomCode: currentRoom,
-          roomState: buildRoomState(room, players),
-        },
-        ws
-      );
-      return;
-    }
-
-    if (type === "leave_room") {
-      cleanupClient(currentRoom, ws);
-      currentRoom = null;
-      return;
-    }
-
-    if (currentRoom && rooms.has(currentRoom)) {
-      broadcast(rooms.get(currentRoom), buf.toString(), ws);
+          type: "player
