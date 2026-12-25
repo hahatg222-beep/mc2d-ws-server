@@ -151,3 +151,155 @@ wss.on("connection", (ws) => {
     }
 
     if (!isPlainObject(msg)) return;
+    const type = String(msg.type || "");
+
+    if (type === "ping") {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "pong" }));
+      }
+      return;
+    }
+
+    if (type === "create_room" || type === "join_room" || type === "rejoin_room") {
+      if (currentRoom) {
+        cleanupClient(currentRoom, ws);
+      }
+
+      let roomCode = String(msg.roomCode || "").trim().toUpperCase();
+      if (!roomCode) {
+        roomCode = type === "create_room" ? genRoomCode() : "DEFAULT";
+      }
+
+      if (!rooms.has(roomCode)) {
+        const initOpts = isPlainObject(msg.roomState) ? msg.roomState : msg;
+        const initSeed = normalizeSeed(initOpts.seed ?? msg.seed, null);
+        rooms.set(roomCode, {
+          hostId: null,
+          clients: new Map(),
+          state: createDefaultRoomState({ ...initOpts, seed: initSeed }, initSeed),
+        });
+      }
+
+      const room = rooms.get(roomCode);
+      const rawPlayerId = String(msg.playerId || "").trim();
+      const playerId = rawPlayerId || genId();
+      const name = String(msg.name || "Người chơi").trim().slice(0, 18) || "Người chơi";
+
+      if (!room.hostId || type === "create_room") {
+        room.hostId = playerId;
+      }
+
+      if (isPlainObject(msg.roomState)) {
+        const lockedSeed = room.state.seed;
+        room.state = createDefaultRoomState(
+          {
+            ...room.state,
+            ...msg.roomState,
+            seed: lockedSeed,
+          },
+          lockedSeed
+        );
+      }
+
+      currentRoom = roomCode;
+      room.clients.set(ws, { playerId, name });
+
+      const isHost = room.hostId === playerId;
+      const players = getRoomPlayers(room);
+      const roomState = buildRoomState(room, players);
+
+      if (ws.readyState === 1) {
+        ws.send(
+          JSON.stringify({
+            type: "room_joined",
+            roomCode,
+            playerId,
+            isHost,
+            rejoined: type === "rejoin_room",
+            players,
+            roomState,
+          })
+        );
+      }
+
+      broadcast(
+        room,
+        {
+          type: "player_joined",
+          playerId,
+          name,
+          isHost,
+          players,
+          roomState,
+        },
+        ws
+      );
+      return;
+    }
+
+    if (type === "room_state_update" || type === "world_sync") {
+      if (!currentRoom || !rooms.has(currentRoom)) return;
+      const room = rooms.get(currentRoom);
+      const patch = isPlainObject(msg.roomState)
+        ? msg.roomState
+        : isPlainObject(msg.state)
+          ? msg.state
+          : msg;
+
+      if (isPlainObject(patch)) {
+        const lockedSeed = room.state.seed;
+        room.state = createDefaultRoomState(
+          {
+            ...room.state,
+            ...patch,
+            seed: lockedSeed,
+          },
+          lockedSeed
+        );
+      }
+
+      const players = getRoomPlayers(room);
+      broadcast(
+        room,
+        {
+          type,
+          roomCode: currentRoom,
+          roomState: buildRoomState(room, players),
+        },
+        ws
+      );
+      return;
+    }
+
+    if (type === "leave_room") {
+      cleanupClient(currentRoom, ws);
+      currentRoom = null;
+      return;
+    }
+
+    if (currentRoom && rooms.has(currentRoom)) {
+      broadcast(rooms.get(currentRoom), buf.toString(), ws);
+    }
+  });
+
+  ws.on("close", () => {
+    cleanupClient(currentRoom, ws);
+    currentRoom = null;
+  });
+
+  ws.on("error", (err) => {
+    console.error("ws client error:", err.message);
+  });
+});
+
+wss.on("error", (err) => {
+  console.error("wss error:", err.message);
+});
+
+server.on("error", (err) => {
+  console.error("http server error:", err.message);
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log("Listening on", PORT);
+});
