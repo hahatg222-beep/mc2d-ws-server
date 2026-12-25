@@ -204,4 +204,76 @@ wss.on("connection", (ws) => {
       broadcast(
         room,
         {
-          type: "player
+          type: "player_joined",
+          playerId,
+          name,
+          isHost,
+          players,
+          roomState,
+        },
+        ws
+      );
+      return;
+    }
+
+    if (type === "room_state_update" || type === "world_sync") {
+      if (!currentRoom || !rooms.has(currentRoom)) return;
+      const room = rooms.get(currentRoom);
+      const patch = isPlainObject(msg.roomState)
+        ? msg.roomState
+        : isPlainObject(msg.state)
+          ? msg.state
+          : msg;
+
+      if (isPlainObject(patch)) {
+        room.state = createDefaultRoomState({
+          ...room.state,
+          ...patch,
+        });
+      }
+
+      const players = getRoomPlayers(room);
+      broadcast(
+        room,
+        {
+          type,
+          roomCode: currentRoom,
+          roomState: buildRoomState(room, players),
+        },
+        ws
+      );
+      return;
+    }
+
+    if (type === "leave_room") {
+      cleanupClient(currentRoom, ws);
+      currentRoom = null;
+      return;
+    }
+
+    if (currentRoom && rooms.has(currentRoom)) {
+      broadcast(rooms.get(currentRoom), buf.toString(), ws);
+    }
+  });
+
+  ws.on("close", () => {
+    cleanupClient(currentRoom, ws);
+    currentRoom = null;
+  });
+
+  ws.on("error", (err) => {
+    console.error("ws client error:", err.message);
+  });
+});
+
+wss.on("error", (err) => {
+  console.error("wss error:", err.message);
+});
+
+server.on("error", (err) => {
+  console.error("http server error:", err.message);
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log("Listening on", PORT);
+});
